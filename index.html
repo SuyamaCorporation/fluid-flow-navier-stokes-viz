@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>流体シミュレーション インタラクティブ ビジュアライザー</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { background: #000; font-family: 'Segoe UI', sans-serif; overflow: hidden; }
+  #fluidCanvas { display: block; cursor: crosshair; touch-action: none; }
+  .ctrl-panel {
+    position: fixed; top: 0; right: 0; width: 220px;
+    background: rgba(0,0,0,0.85); backdrop-filter: blur(8px);
+    border-left: 1px solid rgba(255,255,255,0.1);
+    height: 100vh; overflow-y: auto; z-index: 10; padding: 12px;
+  }
+  .ctrl-panel label { color: #9ca3af; font-size: 11px; }
+  .ctrl-panel input[type=range] { width: 100%; accent-color: #60a5fa; }
+  .mode-btn { padding: 4px 8px; border-radius: 6px; font-size: 11px; cursor: pointer; border: 1px solid rgba(255,255,255,0.2); color: #d1d5db; background: rgba(255,255,255,0.05); transition: all 0.2s; }
+  .mode-btn.active { background: rgba(96,165,250,0.3); border-color: #60a5fa; color: #93c5fd; }
+  .mode-btn:hover { background: rgba(255,255,255,0.1); }
+  #fpsDisplay { color: #4ade80; font-size: 11px; }
+  .menu-toggle { position:fixed;top:8px;right:8px;z-index:20;background:rgba(0,0,0,0.6);border:1px solid rgba(255,255,255,0.2);color:#fff;padding:6px 10px;border-radius:8px;cursor:pointer;font-size:12px; }
+  @media (max-width: 640px) {
+    .ctrl-panel { width: 100%; height: auto; bottom: 0; top: auto; overflow-y: scroll; max-height: 40vh; border-left:none; border-top:1px solid rgba(255,255,255,0.1); }
+    #fluidCanvas { height: 60vh !important; }
+  }
+</style>
+</head>
+<body>
+<canvas id="fluidCanvas" aria-label="流体シミュレーションキャンバス"></canvas>
+<button class="menu-toggle" onclick="togglePanel()" aria-label="コントロールパネル切り替え">⚙</button>
+
+<div class="ctrl-panel" id="ctrlPanel">
+  <h2 class="text-white font-bold text-sm mb-3">🌊 流体シミュレーター</h2>
+  <div id="fpsDisplay">FPS: --</div>
+
+  <div class="mt-3 mb-2">
+    <label>拡散係数</label>
+    <input type="range" id="diffSlider" min="0" max="0.0002" step="0.00001" value="0.00005">
+    <span id="diffVal" class="text-blue-400 text-xs">0.00005</span>
+  </div>
+
+  <div class="mb-2">
+    <label>粘性</label>
+    <input type="range" id="viscSlider" min="0" max="0.0002" step="0.00001" value="0.00001">
+    <span id="viscVal" class="text-blue-400 text-xs">0.00001</span>
+  </div>
+
+  <div class="mb-3">
+    <label>カラーモード</label>
+    <div class="flex flex-wrap gap-1 mt-1">
+      <button class="mode-btn active" onclick="setColorMode('velocity')" id="cm-velocity" aria-pressed="true">速度</button>
+      <button class="mode-btn" onclick="setColorMode('vorticity')" id="cm-vorticity" aria-pressed="false">渦度</button>
+      <button class="mode-btn" onclick="setColorMode('density')" id="cm-density" aria-pressed="false">密度</button>
+    </div>
+  </div>
+
+  <div class="mb-3">
+    <label>インタラクションモード</label>
+    <div class="flex flex-wrap gap-1 mt-1">
+      <button class="mode-btn active" onclick="setInteractMode('fluid')" id="im-fluid" aria-pressed="true">流体</button>
+      <button class="mode-btn" onclick="setInteractMode('wall')" id="im-wall" aria-pressed="false">壁追加</button>
+      <button class="mode-btn" onclick="setInteractMode('smoke')" id="im-smoke" aria-pressed="false">煙源</button>
+    </div>
+  </div>
+
+  <button onclick="resetSim()" class="w-full mt-2 py-2 rounded-lg text-white text-sm font-medium bg-red-900 hover:bg-red-800 border border-red-700 transition-colors focus:outline-none focus:ring-2 focus:ring-red-500">
+    🔄 リセット
+  </button>
+
+  <div class="mt-3 text-gray-500 text-xs">
+    ドラッグで流体を動かす<br>
+    壁モード: クリックで壁追加<br>
+    煙モード: クリックで煙発生
+  </div>
+</div>
+
+<script>
+// ===== Jos Stam Stable Fluids =====
+const N = 64; // Grid size
+const ITER = 16; // Pressure iterations
+const DT = 0.1;
+
+let diff = 0.00005, visc = 0.00001;
+let colorMode = 'velocity', interactMode = 'fluid';
+
+// Arrays: [N+2][N+2]
+const sz = (N+2) * (N+2);
+let vx = new Float32Array(sz), vy = new Float32Array(sz);
+let vx0 = new Float32Array(sz), vy0 = new Float32Array(sz);
+let dens = new Float32Array(sz), dens0 = new Float32Array(sz);
+let walls = new Uint8Array(sz);
+
+const IX = (i, j) => i + (N+2) * j;
+
+function setBnd(b, x) {
+  for (let i = 1; i <= N; i++) {
+    x[IX(0,i)] = b===1 ? -x[IX(1,i)] : x[IX(1,i)];
+    x[IX(N+1,i)] = b===1 ? -x[IX(N,i)] : x[IX(N,i)];
+    x[IX(i,0)] = b===2 ? -x[IX(i,1)] : x[IX(i,1)];
+    x[IX(i,N+1)] = b===2 ? -x[IX(i,N)] : x[IX(i,N)];
+  }
+  x[IX(0,0)] = 0.5*(x[IX(1,0)] + x[IX(0,1)]);
+  x[IX(0,N+1)] = 0.5*(x[IX(1,N+1)] + x[IX(0,N)]);
+  x[IX(N+1,0)] = 0.5*(x[IX(N,0)] + x[IX(N+1,1)]);
+  x[IX(N+1,N+1)] = 0.5*(x[IX(N,N+1)] + x[IX(N+1,N)]);
+}
+
+function linSolve(b, x, x0, a, c) {
+  const cInv = 1.0 / c;
+  for (let k = 0; k < ITER; k++) {
+    for (let j = 1; j <= N; j++) {
+      for (let i = 1; i <= N; i++) {
+        if (walls[IX(i,j)]) { x[IX(i,j)] = 0; continue; }
+        x[IX(i,j)] = (x0[IX(i,j)] + a*(x[IX(i-1,j)] + x[IX(i+1,j)] + x[IX(i,j-1)] + x[IX(i,j+1)])) * cInv;
+      }
+    }
+    setBnd(b, x);
+  }
+}
+
+function diffuseStep(b, x, x0, diff) {
+  const a = DT * diff * N * N;
+  linSolve(b, x, x0, a, 1 + 4*a);
+}
+
+function advect(b, d, d0, u, v) {
+  const dt0 = DT * N;
+  for (let j = 1; j <= N; j++) {
+    for (let i = 1; i <= N; i++) {
+      if (walls[IX(i,j)]) { d[IX(i,j)] = 0; continue; }
+      let x = i - dt0*u[IX(i,j)];
+      let y = j - dt0*v[IX(i,j)];
+      x = Math.max(0.5, Math.min(N+0.5, x));
+      y = Math.max(0.5, Math.min(N+0.5, y));
+      const i0 = Math.floor(x)|0, i1 = i0+1;
+      const j0 = Math.floor(y)|0, j1 = j0+1;
+      const s1 = x-i0, s0 = 1-s1;
+      const t1 = y-j0, t0 = 1-t1;
+      d[IX(i,j)] = s0*(t0*d0[IX(i0,j0)] + t1*d0[IX(i0,j1)]) + s1*(t0*d0[IX(i1,j0)] + t1*d0[IX(i1,j1)]);
+    }
+  }
+  setBnd(b, d);
+}
+
+function project(u, v, p, div) {
+  const h = 1.0/N;
+  for (let j = 1; j <= N; j++) {
+    for (let i = 1; i <= N; i++) {
+      div[IX(i,j)] = -0.5*h*(u[IX(i+1,j)] - u[IX(i-1,j)] + v[IX(i,j+1)] - v[IX(i,j-1)]);
+      p[IX(i,j)] = 0;
+    }
+  }
+  setBnd(0, div); setBnd(0, p);
+  linSolve(0, p, div, 1, 4);
+  for (let j = 1; j <= N; j++) {
+    for (let i = 1; i <= N; i++) {
+      if (walls[IX(i,j)]) { u[IX(i,j)] = 0; v[IX(i,j)] = 0; continue; }
+      u[IX(i,j)] -= 0.5*(p[IX(i+1,j)] - p[IX(i-1,j)])*N;
+      v[IX(i,j)] -= 0.5*(p[IX(i,j+1)] - p[IX(i,j-1)])*N;
+    }
+  }
+  setBnd(1, u); setBnd(2, v);
+}
+
+function stepVelocity() {
+  diffuseStep(1, vx0, vx, visc);
+  diffuseStep(2, vy0, vy, visc);
+  project(vx0, vy0, vx, vy);
+  advect(1, vx, vx0, vx0, vy0);
+  advect(2, vy, vy0, vx0, vy0);
+  project(vx, vy, vx0, vy0);
+}
+
+function stepDensity() {
+  diffuseStep(0, dens0, dens, diff);
+  advect(0, dens, dens0, vx, vy);
+}
+
+function addForce(i, j, amtX, amtY) {
+  if (i < 1 || i > N || j < 1 || j > N) return;
+  vx[IX(i,j)] += amtX;
+  vy[IX(i,j)] += amtY;
+}
+
+function addDensity(i, j, amt) {
+  if (i < 1 || i > N || j < 1 || j > N) return;
+  dens[IX(i,j)] += amt;
+}
+
+// Canvas setup
+const canvas = document.getElementById('fluidCanvas');
+const ctx = canvas.getContext('2d');
+let W, H, cellW, cellH;
+let imgData, pixelBuf;
+
+function resizeCanvas() {
+  const panelW = window.innerWidth > 640 ? 220 : 0;
+  W = window.innerWidth - panelW;
+  H = window.innerHeight;
+  canvas.width = W; canvas.height = H;
+  cellW = W / N; cellH = H / N;
+  imgData = ctx.createImageData(W, H);
+  pixelBuf = imgData.data;
+}
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+
+// Mouse/Touch
+let mouseDown = false, lastX = -1, lastY = -1;
+let smokeSourceActive = false;
+
+function canvasToGrid(cx, cy) {
+  return {
+    i: Math.floor(cx / cellW) + 1,
+    j: Math.floor(cy / cellH) + 1
+  };
+}
+
+canvas.addEventListener('mousedown', (e) => {
+  mouseDown = true;
+  const rect = canvas.getBoundingClientRect();
+  lastX = e.clientX - rect.left;
+  lastY = e.clientY - rect.top;
+  if (interactMode === 'wall') { const {i,j} = canvasToGrid(lastX, lastY); if(i>=1&&i<=N&&j>=1&&j<=N) walls[IX(i,j)] = 1; }
+  if (interactMode === 'smoke') { const {i,j} = canvasToGrid(lastX, lastY); addDensity(i,j,50); }
+});
+canvas.addEventListener('mouseup', () => { mouseDown = false; lastX = lastY = -1; });
+canvas.addEventListener('mousemove', (e) => {
+  if (!mouseDown) return;
+  const rect = canvas.getBoundingClientRect();
+  const cx = e.clientX - rect.left, cy = e.clientY - rect.top;
+  if (lastX >= 0 && interactMode === 'fluid') {
+    const {i,j} = canvasToGrid(cx, cy);
+    const fx = (cx - lastX) * 0.8, fy = (cy - lastY) * 0.8;
+    addForce(i,j,fx,fy);
+    addDensity(i,j,5);
+  }
+  if (interactMode === 'wall') { const {i,j} = canvasToGrid(cx, cy); if(i>=1&&i<=N&&j>=1&&j<=N) walls[IX(i,j)] = 1; }
+  lastX = cx; lastY = cy;
+});
+
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  mouseDown = true;
+  const rect = canvas.getBoundingClientRect();
+  lastX = e.touches[0].clientX - rect.left;
+  lastY = e.touches[0].clientY - rect.top;
+}, { passive: false });
+canvas.addEventListener('touchend', () => { mouseDown = false; lastX = lastY = -1; });
+canvas.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  if (!mouseDown) return;
+  const rect = canvas.getBoundingClientRect();
+  const cx = e.touches[0].clientX - rect.left, cy = e.touches[0].clientY - rect.top;
+  if (lastX >= 0 && interactMode === 'fluid') {
+    const {i,j} = canvasToGrid(cx, cy);
+    addForce(i,j,(cx-lastX)*0.8,(cy-lastY)*0.8);
+    addDensity(i,j,5);
+  }
+  lastX = cx; lastY = cy;
+}, { passive: false });
+
+// Auto smoke sources
+const smokeSources = [
+  { i: N/4|0, j: N/2|0 },
+  { i: 3*N/4|0, j: N/3|0 }
+];
+
+function hslToRgb(h, s, l) {
+  h = ((h%360)+360)%360;
+  s/=100; l/=100;
+  const c = (1-Math.abs(2*l-1))*s;
+  const x = c*(1-Math.abs((h/60)%2-1));
+  const m = l-c/2;
+  let r,g,b;
+  if(h<60){r=c;g=x;b=0}else if(h<120){r=x;g=c;b=0}else if(h<180){r=0;g=c;b=x}else if(h<240){r=0;g=x;b=c}else if(h<300){r=x;g=0;b=c}else{r=c;g=0;b=x}
+  return [(r+m)*255,(g+m)*255,(b+m)*255];
+}
+
+function render() {
+  const W2 = canvas.width, H2 = canvas.height;
+  const nx = N, ny = N;
+  const pw = W2/nx|0, ph = H2/ny|0;
+
+  // Use ImageData for speed
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const idx = IX(i+1, j+1);
+      let r=0,g=0,b=0;
+
+      if (walls[idx]) { r=60;g=60;b=80; }
+      else if (colorMode === 'velocity') {
+        const u = vx[idx], v2 = vy[idx];
+        const speed = Math.sqrt(u*u+v2*v2);
+        const hue = (Math.atan2(v2,u)/Math.PI*180+180);
+        const light = Math.min(70, 20+speed*8);
+        [r,g,b] = hslToRgb(hue, 80, light);
+        const d = dens[idx];
+        r = Math.min(255, r + d*0.5);
+        g = Math.min(255, g + d*0.5);
+        b = Math.min(255, b + d*0.5);
+      } else if (colorMode === 'vorticity') {
+        const dvy_dx = vx[IX(i+2,j+1)] - vx[IX(i,j+1)];
+        const dvx_dy = vy[IX(i+1,j+2)] - vy[IX(i+1,j)];
+        const vort = (dvy_dx - dvx_dy) * 10;
+        r = vort > 0 ? Math.min(255,vort*5) : 0;
+        g = 0;
+        b = vort < 0 ? Math.min(255,-vort*5) : 0;
+      } else { // density
+        const d = Math.min(255, dens[idx] * 2);
+        r=d; g=d; b=d;
+      }
+
+      // Paint pixel block
+      const px = (i*W2/nx)|0, py = (j*H2/ny)|0;
+      const pw2 = ((i+1)*W2/nx)|0 - px;
+      const ph2 = ((j+1)*H2/ny)|0 - py;
+      for (let dy=0; dy<ph2; dy++) {
+        for (let dx=0; dx<pw2; dx++) {
+          const pidx = ((py+dy)*W2 + (px+dx))*4;
+          pixelBuf[pidx] = r;
+          pixelBuf[pidx+1] = g;
+          pixelBuf[pidx+2] = b;
+          pixelBuf[pidx+3] = 255;
+        }
+      }
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
+// FPS
+let lastTime = 0, frameCount = 0, fps = 0;
+
+function step(ts) {
+  // Add smoke from sources
+  smokeSources.forEach(s => {
+    addDensity(s.i, s.j, 0.5);
+    addForce(s.i, s.j, (Math.random()-0.5)*0.5, -0.5);
+  });
+
+  // Decay density
+  for (let k = 0; k < sz; k++) {
+    dens[k] *= 0.995;
+    vx[k] *= 0.999;
+    vy[k] *= 0.999;
+  }
+
+  stepVelocity();
+  stepDensity();
+  render();
+
+  frameCount++;
+  if (ts - lastTime > 1000) {
+    fps = frameCount;
+    frameCount = 0;
+    lastTime = ts;
+    document.getElementById('fpsDisplay').textContent = `FPS: ${fps}`;
+  }
+
+  requestAnimationFrame(step);
+}
+
+function resetSim() {
+  vx.fill(0); vy.fill(0); vx0.fill(0); vy0.fill(0);
+  dens.fill(0); dens0.fill(0); walls.fill(0);
+}
+
+function setColorMode(m) {
+  colorMode = m;
+  ['velocity','vorticity','density'].forEach(cm => {
+    const btn = document.getElementById('cm-'+cm);
+    btn.classList.toggle('active', cm === m);
+    btn.setAttribute('aria-pressed', cm === m);
+  });
+}
+
+function setInteractMode(m) {
+  interactMode = m;
+  ['fluid','wall','smoke'].forEach(im => {
+    const btn = document.getElementById('im-'+im);
+    btn.classList.toggle('active', im === m);
+    btn.setAttribute('aria-pressed', im === m);
+  });
+}
+
+function togglePanel() {
+  const p = document.getElementById('ctrlPanel');
+  p.style.display = p.style.display === 'none' ? '' : 'none';
+}
+
+document.getElementById('diffSlider').addEventListener('input', (e) => {
+  diff = parseFloat(e.target.value);
+  document.getElementById('diffVal').textContent = diff.toFixed(5);
+});
+document.getElementById('viscSlider').addEventListener('input', (e) => {
+  visc = parseFloat(e.target.value);
+  document.getElementById('viscVal').textContent = visc.toFixed(5);
+});
+
+requestAnimationFrame(step);
+</script>
+</body>
+</html>
